@@ -1,7 +1,7 @@
 # localai-rs
 
-llama.cpp を直接ビルドして GGUF モデルの推論を行う、最小構成の Rust プロジェクトです。
-外部 Rust クレートへの依存はビルド時の `cmake` と `bindgen` のみです。
+llama.cpp を直接ビルドして GGUF モデルの推論を行う Rust プロジェクトです。
+モデルパスを省略すると HuggingFace から自動ダウンロードします。
 
 ## ディレクトリ構成
 
@@ -12,7 +12,6 @@ localai-rs/
 ├── src/
 │   ├── lib.rs      # safe ラッパー (~200行)
 │   └── main.rs     # 推論 CLI
-└── llama.cpp/      # git submodule (llama.cpp 本体)
 ```
 
 ## 前提条件
@@ -25,21 +24,24 @@ localai-rs/
 ## セットアップ
 
 ```bash
-# 1. llama.cpp を submodule として追加
-git submodule add https://github.com/ggml-org/llama.cpp llama.cpp
-git submodule update --init
+# 1. llama.cpp を任意の場所に clone
+git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp
 
-# 2. モデルをダウンロード (huggingface-cli が便利)
-pip install huggingface-cli
-huggingface-cli download unsloth/gemma-4-E2B-it-GGUF \
-  gemma-4-E2B-it-Q4_K_M.gguf \
-  --local-dir models/
+# 2. LLAMA_CPP_DIR を指定してビルド & 実行 (モデルは自動ダウンロード)
+LLAMA_CPP_DIR=~/llama.cpp cargo run --release -- "日本の首都はどこですか？"
+```
 
-# 3. ビルド & 実行
-cargo run --release -- models/gemma-4-E2B-it-Q4_K_M.gguf "日本の首都はどこですか？"
+デフォルトでは `../../ggml-org/llama.cpp` を参照します。
+別の場所に配置する場合は `LLAMA_CPP_DIR` 環境変数でパスを指定してください。
+
+モデルを手動で指定する場合:
+
+```bash
+LLAMA_CPP_DIR=~/llama.cpp cargo run --release -- models/gemma-4-E2B-it-Q4_K_M.gguf "日本の首都はどこですか？"
 ```
 
 初回ビルドは llama.cpp の C++ コンパイルに数分かかります。
+モデルは `~/.cache/localai/models/` にキャッシュされます。
 
 ## モデルの選択
 
@@ -62,19 +64,19 @@ Metal GPU アクセラレーションは Apple ターゲットで自動的に有
 
 ## 設計方針
 
-- **外部依存ゼロ** (ランタイム): llama.cpp の C API (`llama.h`) のみに依存
 - **build.rs**: cmake で llama.cpp をビルド、bindgen で FFI を自動生成
 - **safe ラッパー**: ~200 行の最小限の Rust ラッパー (Backend, Model, Context, Batch, Sampler)
-- **llama.cpp のバージョン管理**: git submodule なので好きなコミットに固定可能
+- **モデル自動ダウンロード**: `hf-hub` クレートで HuggingFace から取得・キャッシュ
+- **llama.cpp の配置**: `LLAMA_CPP_DIR` 環境変数で任意のパスを指定可能
 
 ## トラブルシューティング
 
 ### `unknown model architecture: 'gemma4'`
 
-llama.cpp の submodule が古いです。更新してください:
+llama.cpp のバージョンが古いです。更新してください:
 
 ```bash
-cd llama.cpp && git pull origin master && cd ..
+cd ~/llama.cpp && git pull origin master && cd -
 cargo clean && cargo run --release -- ...
 ```
 

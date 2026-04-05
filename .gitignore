@@ -1,5 +1,7 @@
 /target
 /tmp
+/models/
+*.gguf
 Cargo.lock
 *.swp
 *.swo

@@ -2,13 +2,14 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    let llama_dir = PathBuf::from("llama.cpp");
+    let llama_dir = PathBuf::from(
+        env::var("LLAMA_CPP_DIR").unwrap_or_else(|_| "../../ggml-org/llama.cpp".to_string()),
+    );
 
     if !llama_dir.join("CMakeLists.txt").exists() {
         panic!(
-            "llama.cpp が見つかりません。以下のコマンドで追加してください:\n\
-             git submodule add https://github.com/ggml-org/llama.cpp llama.cpp\n\
-             git submodule update --init"
+            "llama.cpp が見つかりません。LLAMA_CPP_DIR 環境変数でパスを指定するか、\n\
+             デフォルトの ../../ggml-org/llama.cpp にリポジトリを配置してください。"
         );
     }
 
@@ -97,6 +98,7 @@ fn main() {
 
     // ── 4. 再ビルドの条件 ──
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=llama.cpp/include/llama.h");
-    println!("cargo:rerun-if-changed=llama.cpp/ggml/include/ggml.h");
+    println!("cargo:rerun-if-env-changed=LLAMA_CPP_DIR");
+    println!("cargo:rerun-if-changed={}", llama_dir.join("include/llama.h").display());
+    println!("cargo:rerun-if-changed={}", llama_dir.join("ggml/include/ggml.h").display());
 }

@@ -1,15 +1,45 @@
 use std::io::Write;
+use std::path::PathBuf;
+
+const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E2B-it-GGUF";
+const DEFAULT_MODEL_FILE: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
+
+fn resolve_default_model() -> String {
+    let home = std::env::var("HOME").expect("HOME が設定されていません");
+    let cache_dir = PathBuf::from(&home).join(".cache/localai/models");
+
+    eprintln!("デフォルトモデルを準備中: {DEFAULT_MODEL_FILE}");
+
+    let api = hf_hub::api::sync::ApiBuilder::new()
+        .with_cache_dir(cache_dir)
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("エラー: {e}");
+            std::process::exit(1);
+        });
+
+    let repo = api.model(DEFAULT_HF_REPO.to_string());
+    let path = repo.get(DEFAULT_MODEL_FILE).unwrap_or_else(|e| {
+        eprintln!("モデルのダウンロードに失敗: {e}");
+        std::process::exit(1);
+    });
+
+    path.to_string_lossy().into_owned()
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 3 {
-        eprintln!("使い方: {} <model.gguf> <プロンプト>", args[0]);
-        eprintln!("例:     {} model.gguf \"日本の首都はどこですか？\"", args[0]);
-        std::process::exit(1);
-    }
 
-    let model_path = &args[1];
-    let user_prompt = &args[2];
+    let (model_path, user_prompt) = match args.len() {
+        2 => (resolve_default_model(), args[1].clone()),
+        3 => (args[1].clone(), args[2].clone()),
+        _ => {
+            eprintln!("使い方: {} <プロンプト>", args[0]);
+            eprintln!("        {} <model.gguf> <プロンプト>", args[0]);
+            std::process::exit(1);
+        }
+    };
+
     let max_tokens: u32 = 512;
     let n_ctx: u32 = 2048;
 
@@ -18,7 +48,7 @@ fn main() {
 
     // ── 2. モデルロード ──
     eprintln!("モデルをロード中: {model_path}");
-    let model = localai::Model::load(model_path, 99).unwrap_or_else(|e| {
+    let model = localai::Model::load(&model_path, 99).unwrap_or_else(|e| {
         eprintln!("エラー: {e}");
         std::process::exit(1);
     });

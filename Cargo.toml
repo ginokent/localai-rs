@@ -3,6 +3,9 @@ name = "localai"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+hf-hub = "0.4"
+
 [build-dependencies]
 cmake = "0.1"
 bindgen = "0.72"
