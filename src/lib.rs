@@ -10,6 +10,8 @@ pub mod ffi {
     include!(concat!(env!("OUT_DIR"), "/bindings.rs"));
 }
 
+pub mod agent;
+
 use std::ffi::CString;
 use std::fmt;
 
@@ -28,9 +30,9 @@ impl fmt::Display for LlamaError {
 
 impl std::error::Error for LlamaError {}
 
-type Result<T> = std::result::Result<T, LlamaError>;
+pub type Result<T> = std::result::Result<T, LlamaError>;
 
-fn err(msg: impl Into<String>) -> LlamaError {
+pub(crate) fn err(msg: impl Into<String>) -> LlamaError {
     LlamaError(msg.into())
 }
 
@@ -167,7 +169,8 @@ impl Vocab {
     }
 
     /// トークンを文字列に変換
-    pub fn token_to_piece(&self, token: i32) -> String {
+    /// `special`: true にすると `<|tool_call>` 等の特殊トークンもテキスト化する
+    pub fn token_to_piece(&self, token: i32, special: bool) -> String {
         let mut buf = vec![0u8; 128];
         let n = unsafe {
             ffi::llama_token_to_piece(
@@ -175,8 +178,8 @@ impl Vocab {
                 token,
                 buf.as_mut_ptr() as *mut i8,
                 buf.len() as i32,
-                0,     // lstrip
-                false, // special
+                0,
+                special,
             )
         };
 
@@ -191,7 +194,7 @@ impl Vocab {
                     buf.as_mut_ptr() as *mut i8,
                     buf.len() as i32,
                     0,
-                    false,
+                    special,
                 )
             };
             if n2 > 0 {
