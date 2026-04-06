@@ -1,8 +1,10 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E2B-it-GGUF";
-const DEFAULT_MODEL_FILE: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
+//const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E2B-it-GGUF";
+//const DEFAULT_MODEL_FILE: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
+const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E4B-it-GGUF";
+const DEFAULT_MODEL_FILE: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
 
 fn resolve_default_model() -> String {
     let home = std::env::var("HOME").expect("HOME が設定されていません");
