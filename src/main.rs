@@ -6,34 +6,82 @@ use std::path::PathBuf;
 const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E4B-it-GGUF";
 const DEFAULT_MODEL_FILE: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
 
-fn resolve_default_model() -> String {
-    let home = std::env::var("HOME").expect("HOME が設定されていません");
+type BoxError = Box<dyn std::error::Error>;
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("エラー: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), BoxError> {
+    let args: Vec<String> = std::env::args().collect();
+
+    // --agent モードの検出
+    let agent_mode = args.get(1).map_or(false, |a| a == "--agent");
+
+    let (model_path, user_prompt) = if agent_mode {
+        match args.len() {
+            3 => (resolve_default_model()?, args[2].clone()),
+            4 => (args[2].clone(), args[3].clone()),
+            _ => {
+                eprintln!("使い方: {} --agent <プロンプト>", args[0]);
+                eprintln!("        {} --agent <model.gguf> <プロンプト>", args[0]);
+                return Err("引数が不正です".into());
+            }
+        }
+    } else {
+        match args.len() {
+            2 => (resolve_default_model()?, args[1].clone()),
+            3 => (args[1].clone(), args[2].clone()),
+            _ => {
+                eprintln!("使い方: {} <プロンプト>", args[0]);
+                eprintln!("        {} <model.gguf> <プロンプト>", args[0]);
+                eprintln!("        {} --agent <プロンプト>", args[0]);
+                return Err("引数が不正です".into());
+            }
+        }
+    };
+
+    // ── バックエンド初期化 ──
+    let _backend = localai::Backend::init();
+
+    // ── モデルロード ──
+    eprintln!("モデルをロード中: {model_path}");
+    let model = localai::Model::load(&model_path, 99)?;
+
+    if agent_mode {
+        let n_ctx: u32 = 32768;
+        run_agent(&model, &user_prompt, n_ctx)?;
+    } else {
+        let n_ctx: u32 = 2048;
+        run_simple(&model, &user_prompt, n_ctx)?;
+    }
+
+    Ok(())
+}
+
+fn resolve_default_model() -> Result<String, BoxError> {
+    let home = std::env::var("HOME")?;
     let cache_dir = PathBuf::from(&home).join(".cache/localai/models");
 
     eprintln!("デフォルトモデルを準備中: {DEFAULT_MODEL_FILE}");
 
     let api = hf_hub::api::sync::ApiBuilder::new()
         .with_cache_dir(cache_dir)
-        .build()
-        .unwrap_or_else(|e| {
-            eprintln!("エラー: {e}");
-            std::process::exit(1);
-        });
+        .build()?;
 
     let repo = api.model(DEFAULT_HF_REPO.to_string());
-    let path = repo.get(DEFAULT_MODEL_FILE).unwrap_or_else(|e| {
-        eprintln!("モデルのダウンロードに失敗: {e}");
-        std::process::exit(1);
-    });
+    let path = repo.get(DEFAULT_MODEL_FILE)?;
 
-    path.to_string_lossy().into_owned()
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn searxng_search(arguments_json: &str) -> String {
     let base_url =
         std::env::var("SEARXNG_URL").unwrap_or_else(|_| "http://localhost:8080".to_string());
 
-    // arguments から query を抽出
     let query = match serde_json::from_str::<serde_json::Value>(arguments_json) {
         Ok(v) => v
             .get("query")
@@ -66,7 +114,6 @@ fn searxng_search(arguments_json: &str) -> String {
         None => return "検索結果が空です".to_string(),
     };
 
-    // 上位 5 件を整形
     let mut output = String::new();
     for (i, result) in results.iter().take(5).enumerate() {
         let title = result.get("title").and_then(|t| t.as_str()).unwrap_or("");
@@ -145,17 +192,14 @@ fn web_fetch(arguments_json: &str) -> String {
 fn html_to_text(html: &str) -> String {
     use regex::Regex;
 
-    // <script>...</script> と <style>...</style> を除去
     let re_script = Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap();
     let s = re_script.replace_all(html, "");
     let re_style = Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap();
     let s = re_style.replace_all(&s, "");
 
-    // HTML タグを除去
     let re_tags = Regex::new(r"<[^>]+>").unwrap();
     let s = re_tags.replace_all(&s, " ");
 
-    // HTML エンティティの基本的なデコード
     let s = s
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -164,7 +208,6 @@ fn html_to_text(html: &str) -> String {
         .replace("&#39;", "'")
         .replace("&nbsp;", " ");
 
-    // 連続空白を正規化
     let re_spaces = Regex::new(r"\s+").unwrap();
     let s = re_spaces.replace_all(&s, " ");
 
@@ -188,57 +231,10 @@ fn urlencoded(s: &str) -> String {
     result
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-
-    // --agent モードの検出
-    let agent_mode = args.get(1).map_or(false, |a| a == "--agent");
-
-    let (model_path, user_prompt) = if agent_mode {
-        match args.len() {
-            3 => (resolve_default_model(), args[2].clone()),
-            4 => (args[2].clone(), args[3].clone()),
-            _ => {
-                eprintln!("使い方: {} --agent <プロンプト>", args[0]);
-                eprintln!("        {} --agent <model.gguf> <プロンプト>", args[0]);
-                std::process::exit(1);
-            }
-        }
-    } else {
-        match args.len() {
-            2 => (resolve_default_model(), args[1].clone()),
-            3 => (args[1].clone(), args[2].clone()),
-            _ => {
-                eprintln!("使い方: {} <プロンプト>", args[0]);
-                eprintln!("        {} <model.gguf> <プロンプト>", args[0]);
-                eprintln!("        {} --agent <プロンプト>", args[0]);
-                std::process::exit(1);
-            }
-        }
-    };
-
-    let n_ctx: u32 = 2048;
-
-    // ── 1. バックエンド初期化 ──
-    let _backend = localai::Backend::init();
-
-    // ── 2. モデルロード ──
-    eprintln!("モデルをロード中: {model_path}");
-    let model = localai::Model::load(&model_path, 99).unwrap_or_else(|e| {
-        eprintln!("エラー: {e}");
-        std::process::exit(1);
-    });
-
-    if agent_mode {
-        run_agent(&model, &user_prompt, n_ctx);
-    } else {
-        run_simple(&model, &user_prompt, n_ctx);
-    }
-}
-
-fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
+fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<(), BoxError> {
     let vocab = model.vocab();
-    let format = localai::agent::Gemma4Format::new(vocab.eos());
+    // token 50 = <|tool_response> (llama.cpp の EOG トークンリストから確認済み)
+    let format = localai::agent::Gemma4Format::new(vocab.eos(), 50);
 
     let tools = vec![
         localai::agent::ToolDef {
@@ -266,11 +262,7 @@ fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
     ];
 
     let mut agent =
-        localai::agent::Agent::new(model, format, n_ctx, 512, (64, 0.95, 1.0, 42))
-            .unwrap_or_else(|e| {
-                eprintln!("エラー: {e}");
-                std::process::exit(1);
-            });
+        localai::agent::Agent::new(model, format, n_ctx, 512, (64, 0.95, 1.0, 42))?;
 
     let stderr = std::io::stderr();
     let result = agent.run(
@@ -284,63 +276,39 @@ fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
         },
         stderr.lock(),
         5,
-    );
+    )?;
 
-    match result {
-        Ok(answer) => {
-            println!();
-            println!("{answer}");
-        }
-        Err(e) => {
-            eprintln!("\nエラー: {e}");
-            std::process::exit(1);
-        }
-    }
-
+    println!("\n{result}");
     eprintln!("--- 生成完了 ---");
+    Ok(())
 }
 
-fn run_simple(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
+fn run_simple(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<(), BoxError> {
     let vocab = model.vocab();
     let max_tokens: u32 = 512;
 
-    // ── コンテキスト作成 ──
-    let mut ctx = localai::Context::new(model, n_ctx).unwrap_or_else(|e| {
-        eprintln!("エラー: {e}");
-        std::process::exit(1);
-    });
+    let mut ctx = localai::Context::new(model, n_ctx)?;
 
-    // ── プロンプトをトークナイズ ──
     let prompt = format!("<bos><|turn>user\n{user_prompt}<turn|>\n<|turn>model\n");
-    let tokens = vocab.tokenize(&prompt, true).unwrap_or_else(|e| {
-        eprintln!("エラー: {e}");
-        std::process::exit(1);
-    });
+    let tokens = vocab.tokenize(&prompt, true)?;
 
     let n_prompt = tokens.len();
     eprintln!("プロンプトトークン数: {n_prompt}");
 
     if n_prompt as u32 + max_tokens > n_ctx {
-        eprintln!("エラー: プロンプトが長すぎます");
-        std::process::exit(1);
+        return Err("プロンプトが長すぎます".into());
     }
 
-    // ── バッチにプロンプトを追加してデコード (prefill) ──
     let mut batch = localai::Batch::new(n_ctx);
     for (i, &token) in tokens.iter().enumerate() {
         let is_last = i == n_prompt - 1;
-        batch.add(token, i as i32, is_last).unwrap();
+        batch.add(token, i as i32, is_last)?;
     }
 
-    ctx.decode(&batch).unwrap_or_else(|e| {
-        eprintln!("エラー: {e}");
-        std::process::exit(1);
-    });
+    ctx.decode(&batch)?;
 
-    // ── サンプラー設定 ──
     let mut sampler = localai::Sampler::new(64, 0.95, 1.0, 42);
 
-    // ── トークン生成ループ ──
     let eos = vocab.eos();
     let eot = "<turn|>";
     let mut output = String::new();
@@ -365,17 +333,14 @@ fn run_simple(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
         print!("{piece}");
         std::io::stdout().flush().ok();
 
-        // 次のトークンをデコード
         batch.clear();
-        batch.add(new_token, cur_pos, true).unwrap();
-        ctx.decode(&batch).unwrap_or_else(|e| {
-            eprintln!("\nエラー: {e}");
-            std::process::exit(1);
-        });
+        batch.add(new_token, cur_pos, true)?;
+        ctx.decode(&batch)?;
 
         cur_pos += 1;
     }
 
     println!();
     eprintln!("--- 生成完了 ---");
+    Ok(())
 }

@@ -39,8 +39,8 @@ pub trait ChatFormat {
     /// 生成テキストから全ての tool_call を検出
     fn parse_tool_calls(&self, generated: &str) -> Vec<ToolCall>;
 
-    /// ターン終了トークン ID を返す
-    fn turn_end_token(&self) -> i32;
+    /// 生成停止すべき全てのトークン ID を返す
+    fn stop_tokens(&self) -> Vec<i32>;
 }
 
 // ────────────────────────────────────────────
@@ -49,11 +49,15 @@ pub trait ChatFormat {
 
 pub struct Gemma4Format {
     eos_token: i32,
+    tool_response_token: i32,
 }
 
 impl Gemma4Format {
-    pub fn new(eos_token: i32) -> Self {
-        Self { eos_token }
+    pub fn new(eos_token: i32, tool_response_token: i32) -> Self {
+        Self {
+            eos_token,
+            tool_response_token,
+        }
     }
 
     /// Gemma 4 独自 dict 形式を JSON に変換
@@ -213,8 +217,8 @@ impl ChatFormat for Gemma4Format {
         calls
     }
 
-    fn turn_end_token(&self) -> i32 {
-        self.eos_token
+    fn stop_tokens(&self) -> Vec<i32> {
+        vec![self.eos_token, self.tool_response_token]
     }
 }
 
@@ -339,13 +343,13 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
 
     /// ターン終了トークンまたは EOS までトークンを生成
     fn generate_until_turn_end<W: Write>(&mut self, writer: &mut W) -> Result<String> {
-        let eos = self.format.turn_end_token();
+        let stop_tokens = self.format.stop_tokens();
         let mut output = String::new();
 
         for _ in 0..self.max_tokens_per_round {
             let new_token = self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
 
-            if new_token == eos {
+            if stop_tokens.contains(&new_token) {
                 break;
             }
 
