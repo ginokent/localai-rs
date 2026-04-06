@@ -342,6 +342,19 @@ fn html_to_text(html: &str) -> String {
     s.trim().to_string()
 }
 
+fn format_size(bytes: u64) -> String {
+    const GB: f64 = 1_073_741_824.0;
+    const MB: f64 = 1_048_576.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 fn urlencoded(s: &str) -> String {
     let mut result = String::new();
     for b in s.bytes() {
@@ -387,12 +400,29 @@ fn resolve_model(spec: &str) -> Result<String, BoxError> {
             .with_cache_dir(cache_dir)
             .build()?;
         let repo = api.model(spec.to_string());
-        let info = repo.info()?;
-        let gguf_files: Vec<_> = info
-            .siblings
-            .iter()
-            .filter(|s| s.rfilename.ends_with(".gguf"))
-            .collect();
+
+        // info_request + blobs=true でファイルサイズを含む JSON を取得
+        // (repo.info() の Siblings 構造体には size フィールドがないため)
+        let response = repo.info_request().query("blobs", "true").call()?;
+        let json: serde_json::Value = response.into_json()?;
+
+        let gguf_files: Vec<(&str, u64)> = json
+            .get("siblings")
+            .and_then(|s| s.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| {
+                        let name = s.get("rfilename")?.as_str()?;
+                        if name.ends_with(".gguf") {
+                            let size = s.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                            Some((name, size))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if gguf_files.is_empty() {
             return Err(format!("{spec} に .gguf ファイルが見つかりません").into());
@@ -400,14 +430,14 @@ fn resolve_model(spec: &str) -> Result<String, BoxError> {
 
         // ファイル一覧は stdout（パイプで使えるように）
         println!("{spec} 内の .gguf ファイル:\n");
-        for f in &gguf_files {
-            println!("  {}", f.rfilename);
+        for (name, size) in &gguf_files {
+            println!("  {:60} {:>8}", name, format_size(*size));
         }
         // ヒントは stderr
         eprintln!("\n使用例:");
         eprintln!(
             "  localai --model {spec}:{}",
-            gguf_files[0].rfilename
+            gguf_files[0].0
         );
         std::process::exit(0);
     }
