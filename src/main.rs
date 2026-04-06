@@ -233,8 +233,9 @@ fn urlencoded(s: &str) -> String {
 
 fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<(), BoxError> {
     let vocab = model.vocab();
-    // token 50 = <|tool_response> (llama.cpp の EOG トークンリストから確認済み)
-    let format = localai::agent::Gemma4Format::new(vocab.eos(), 50);
+    // EOG トークン ID は llama.cpp がモデルの GGUF メタデータから読み取る値
+    // (モデルロード時に "EOG token" として stderr に出力される)
+    let format = localai::agent::Gemma4Format::new(vocab.eos(), 50, 212);
 
     let tools = vec![
         localai::agent::ToolDef {
@@ -269,6 +270,9 @@ fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<()
         "You are a helpful assistant with web search and web fetch capabilities. Use web_search to find information, and web_fetch to read the full content of a specific URL.",
         user_prompt,
         &tools,
+        // ツール実行コールバック:
+        // モデルが出力した tool_call テキストから引数 JSON を抽出し、ここで実際の API 呼び出しを行う。
+        // 結果は文字列として返し、agent.rs 側で Gemma 4 形式に整形してモデルに注入される。
         |tool_call| match tool_call.name.as_str() {
             "web_search" => searxng_search(&tool_call.arguments),
             "web_fetch" => web_fetch(&tool_call.arguments),

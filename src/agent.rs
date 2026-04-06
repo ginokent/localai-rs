@@ -50,13 +50,15 @@ pub trait ChatFormat {
 pub struct Gemma4Format {
     eos_token: i32,
     tool_response_token: i32,
+    eos_s_token: i32,
 }
 
 impl Gemma4Format {
-    pub fn new(eos_token: i32, tool_response_token: i32) -> Self {
+    pub fn new(eos_token: i32, tool_response_token: i32, eos_s_token: i32) -> Self {
         Self {
             eos_token,
             tool_response_token,
+            eos_s_token,
         }
     }
 
@@ -217,8 +219,14 @@ impl ChatFormat for Gemma4Format {
         calls
     }
 
+    /// llama.cpp がモデルの GGUF メタデータから EOG (End of Generation) として
+    /// 登録するトークン一覧に基づく（モデルロード時のログに出力される）:
+    ///   - 106 `<turn|>`          : ターン終了。通常の生成停止
+    ///   - 50  `<|tool_response>` : ツール応答開始。モデルが自力で応答を捏造する前に停止し、
+    ///                              コード側が実際のツール実行結果を注入するために必要
+    ///   - 212 `</s>`             : 文末。会話全体の終了
     fn stop_tokens(&self) -> Vec<i32> {
-        vec![self.eos_token, self.tool_response_token]
+        vec![self.eos_token, self.tool_response_token, self.eos_s_token]
     }
 }
 
@@ -265,6 +273,20 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
         })
     }
 
+    /// エージェントループを実行する。
+    ///
+    /// ## 設計意図
+    ///
+    /// ローカル LLM はテキスト生成のみ行い、HTTP リクエスト等の外部操作はできない。
+    /// ツール呼び出し (tool_call) はモデルが「テキストとして出力する」だけであり、
+    /// 実際の API 呼び出しはコード側が行う。
+    ///
+    /// フロー:
+    /// 1. モデルが `<|tool_call>call:web_search{...}<tool_call|>` を生成（テキスト出力のみ）
+    /// 2. コード側がそのテキストをパースし、`tool_executor` で実際の API を呼ぶ
+    /// 3. API の結果をトークナイズし、KV キャッシュに「注入」(prefill) する
+    /// 4. モデルにとっては「最初からプロンプトに含まれていたかのように」見える
+    /// 5. モデルが検索結果を踏まえて続きを生成する
     pub fn run<E, W>(
         &mut self,
         system: &str,
@@ -304,7 +326,10 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
                 })
                 .collect();
 
-            // ── ツール結果を注入 ──
+            // ── ツール結果を KV キャッシュに注入 ──
+            // format_tool_results は停止トークンから始まるテキストを返す。
+            // 理由: 停止トークンはサンプリング後に break するため decode されず、
+            // KV キャッシュに入っていない。注入テキストの先頭に含めて連続性を保つ。
             let response_text = self.format.format_tool_results(&results);
             let response_tokens = self.vocab.tokenize(&response_text, false)?;
 
@@ -323,7 +348,10 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
         )))
     }
 
-    /// トークン列を一括で decode (prefill)
+    /// トークン列を一括で decode し、KV キャッシュに追加する (prefill)。
+    ///
+    /// 「注入」とはこの操作を指す。ツール結果のテキストをトークナイズして prefill すると、
+    /// モデルにとっては「あたかも最初からコンテキストに含まれていたかのように」見える。
     fn prefill(&mut self, tokens: &[i32]) -> Result<()> {
         if self.cur_pos as u32 + tokens.len() as u32 > self.n_ctx {
             return Err(err("コンテキスト長を超過しました"));
@@ -341,7 +369,13 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
         Ok(())
     }
 
-    /// ターン終了トークンまたは EOS までトークンを生成
+    /// EOG トークンのいずれかが生成されるまでトークンを生成する。
+    ///
+    /// llama.cpp はモデルの GGUF メタデータから EOG トークン一覧を読み取り登録する。
+    /// 生成ループでは、この EOG トークン全てを停止条件にするのが正しい設計
+    /// （llama-server 等の公式実装も同様）。
+    /// 特定の1トークンだけを停止条件にすると、モデルが別の EOG トークンを生成した場合に
+    /// 停止できず、不要なテキスト（架空のツール応答等）を生成し続けてしまう。
     fn generate_until_turn_end<W: Write>(&mut self, writer: &mut W) -> Result<String> {
         let stop_tokens = self.format.stop_tokens();
         let mut output = String::new();
