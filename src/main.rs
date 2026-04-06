@@ -1,10 +1,16 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-//const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E2B-it-GGUF";
-//const DEFAULT_MODEL_FILE: &str = "gemma-4-E2B-it-Q4_K_M.gguf";
-const DEFAULT_HF_REPO: &str = "unsloth/gemma-4-E4B-it-GGUF";
-const DEFAULT_MODEL_FILE: &str = "gemma-4-E4B-it-Q4_K_M.gguf";
+use localai::agent::{Gemma4Format, Message, ToolDef, ToolParam};
+
+const DEFAULT_MODEL_SPEC: &str = "unsloth/gemma-4-E4B-it-GGUF:gemma-4-E4B-it-Q4_K_M.gguf";
+
+const N_CTX: u32 = 32768;
+const MAX_TOKENS_PER_ROUND: u32 = 512;
+const MAX_TOOL_ROUNDS: usize = 5;
+const SAMPLER_PARAMS: (i32, f32, f32, u32) = (64, 0.95, 1.0, 42);
+
+const SYSTEM_PROMPT: &str = "You are a helpful assistant with web search and web fetch capabilities. Use web_search to find information, and web_fetch to read the full content of a specific URL.";
 
 type BoxError = Box<dyn std::error::Error>;
 
@@ -18,64 +24,188 @@ fn main() {
 fn run() -> Result<(), BoxError> {
     let args: Vec<String> = std::env::args().collect();
 
-    // --agent モードの検出
-    let agent_mode = args.get(1).map_or(false, |a| a == "--agent");
+    // オプション解析
+    let mut model_path: Option<String> = None;
+    let mut resume_id: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
 
-    let (model_path, user_prompt) = if agent_mode {
-        match args.len() {
-            3 => (resolve_default_model()?, args[2].clone()),
-            4 => (args[2].clone(), args[3].clone()),
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" => {
+                i += 1;
+                model_path = Some(args.get(i).ok_or("--model にパスが必要です")?.clone());
+            }
+            "--resume" => {
+                i += 1;
+                resume_id = Some(
+                    args.get(i)
+                        .ok_or("--resume にセッション ID が必要です")?
+                        .clone(),
+                );
+            }
             _ => {
-                eprintln!("使い方: {} --agent <プロンプト>", args[0]);
-                eprintln!("        {} --agent <model.gguf> <プロンプト>", args[0]);
-                return Err("引数が不正です".into());
+                positional.push(args[i].clone());
             }
         }
+        i += 1;
+    }
+
+    // モデルパス解決
+    let model_spec = if let Some(id) = &resume_id {
+        // resume 時はセッション JSON からモデルパスを取得
+        let session = Session::load(id)?;
+        session.model.clone()
     } else {
-        match args.len() {
-            2 => (resolve_default_model()?, args[1].clone()),
-            3 => (args[1].clone(), args[2].clone()),
-            _ => {
-                eprintln!("使い方: {} <プロンプト>", args[0]);
-                eprintln!("        {} <model.gguf> <プロンプト>", args[0]);
-                eprintln!("        {} --agent <プロンプト>", args[0]);
-                return Err("引数が不正です".into());
-            }
-        }
+        model_path.unwrap_or_else(|| DEFAULT_MODEL_SPEC.to_string())
     };
 
-    // ── バックエンド初期化 ──
-    let _backend = localai::Backend::init();
+    let model_path = resolve_model(&model_spec)?;
 
-    // ── モデルロード ──
+    // バックエンド初期化 + モデルロード
+    let _backend = localai::Backend::init();
     eprintln!("モデルをロード中: {model_path}");
     let model = localai::Model::load(&model_path, 99)?;
 
-    if agent_mode {
-        let n_ctx: u32 = 32768;
-        run_agent(&model, &user_prompt, n_ctx)?;
+    if positional.is_empty() {
+        // 対話モード
+        run_chat(&model, &model_path, resume_id.as_deref())?;
     } else {
-        let n_ctx: u32 = 2048;
-        run_simple(&model, &user_prompt, n_ctx)?;
+        // one-shot モード
+        let prompt = positional.join(" ");
+        run_oneshot(&model, &prompt)?;
     }
 
     Ok(())
 }
 
-fn resolve_default_model() -> Result<String, BoxError> {
-    let home = std::env::var("HOME")?;
-    let cache_dir = PathBuf::from(&home).join(".cache/localai/models");
+// ────────────────────────────────────────────
+// 対話モード
+// ────────────────────────────────────────────
 
-    eprintln!("デフォルトモデルを準備中: {DEFAULT_MODEL_FILE}");
+fn run_chat(
+    model: &localai::Model,
+    model_path: &str,
+    resume_id: Option<&str>,
+) -> Result<(), BoxError> {
+    let vocab = model.vocab();
+    // EOG トークン ID は llama.cpp がモデルの GGUF メタデータから読み取る値
+    // (モデルロード時に "EOG token" として stderr に出力される)
+    let format = Gemma4Format::new(vocab.eos(), 50, 212);
+    let tools = build_tools();
 
-    let api = hf_hub::api::sync::ApiBuilder::new()
-        .with_cache_dir(cache_dir)
-        .build()?;
+    let mut agent =
+        localai::agent::Agent::new(model, format, N_CTX, MAX_TOKENS_PER_ROUND, SAMPLER_PARAMS)?;
 
-    let repo = api.model(DEFAULT_HF_REPO.to_string());
-    let path = repo.get(DEFAULT_MODEL_FILE)?;
+    let mut session = if let Some(id) = resume_id {
+        let session = Session::load(id)?;
+        eprintln!("セッション再開: {id}");
+        agent.resume(session.messages(), &tools)?;
+        session
+    } else {
+        let mut session = Session::new(model_path);
+        eprintln!("セッション ID: {}", session.id);
+        // system メッセージを保存
+        session.add_message("system", SYSTEM_PROMPT);
+        agent.init(SYSTEM_PROMPT, &tools)?;
+        session
+    };
 
-    Ok(path.to_string_lossy().into_owned())
+    loop {
+        eprint!("> ");
+        std::io::stderr().flush()?;
+
+        let mut input = String::new();
+        if std::io::stdin().read_line(&mut input)? == 0 {
+            break; // EOF
+        }
+        let input = input.trim();
+        if input.is_empty() {
+            continue;
+        }
+        if input == "/exit" || input == "/quit" {
+            break;
+        }
+
+        session.add_message("user", input);
+
+        let stderr = std::io::stderr();
+        // ツール実行コールバック:
+        // モデルが出力した tool_call テキストから引数 JSON を抽出し、ここで実際の API 呼び出しを行う。
+        // 結果は文字列として返し、agent.rs 側でモデル固有の形式に整形してモデルに注入される。
+        let (answer, messages) =
+            agent.chat(input, tool_executor, stderr.lock(), MAX_TOOL_ROUNDS)?;
+
+        session.add_messages(&messages);
+        session.save()?;
+
+        eprintln!(); // ストリーミング出力後の改行
+        println!("{answer}");
+    }
+
+    eprintln!("セッション保存済み: {}", session.id);
+    Ok(())
+}
+
+// ────────────────────────────────────────────
+// one-shot モード
+// ────────────────────────────────────────────
+
+fn run_oneshot(model: &localai::Model, prompt: &str) -> Result<(), BoxError> {
+    let vocab = model.vocab();
+    let format = Gemma4Format::new(vocab.eos(), 50, 212);
+    let tools = build_tools();
+
+    let mut agent =
+        localai::agent::Agent::new(model, format, N_CTX, MAX_TOKENS_PER_ROUND, SAMPLER_PARAMS)?;
+
+    agent.init(SYSTEM_PROMPT, &tools)?;
+
+    let stderr = std::io::stderr();
+    let (answer, _messages) =
+        agent.chat(prompt, tool_executor, stderr.lock(), MAX_TOOL_ROUNDS)?;
+
+    println!("\n{answer}");
+    Ok(())
+}
+
+// ────────────────────────────────────────────
+// ツール定義 + 実行
+// ────────────────────────────────────────────
+
+fn build_tools() -> Vec<ToolDef> {
+    vec![
+        ToolDef {
+            name: "web_search".to_string(),
+            description: "Search the web for information. Returns titles, URLs, and snippets."
+                .to_string(),
+            parameters: vec![ToolParam {
+                name: "query".to_string(),
+                description: "Search query".to_string(),
+                param_type: "STRING".to_string(),
+                required: true,
+            }],
+        },
+        ToolDef {
+            name: "web_fetch".to_string(),
+            description: "Fetch the content of a web page by URL. Returns the page text."
+                .to_string(),
+            parameters: vec![ToolParam {
+                name: "url".to_string(),
+                description: "URL of the web page to fetch".to_string(),
+                param_type: "STRING".to_string(),
+                required: true,
+            }],
+        },
+    ]
+}
+
+fn tool_executor(tool_call: &localai::agent::ToolCall) -> String {
+    match tool_call.name.as_str() {
+        "web_search" => searxng_search(&tool_call.arguments),
+        "web_fetch" => web_fetch(&tool_call.arguments),
+        _ => format!("未知のツール: {}", tool_call.name),
+    }
 }
 
 fn searxng_search(arguments_json: &str) -> String {
@@ -172,7 +302,6 @@ fn web_fetch(arguments_json: &str) -> String {
         Err(e) => return format!("レスポンスの読み取りに失敗: {e}"),
     };
 
-    // 512 KB 上限
     let body = if body.len() > 512 * 1024 {
         body[..512 * 1024].to_string()
     } else {
@@ -181,7 +310,6 @@ fn web_fetch(arguments_json: &str) -> String {
 
     let text = html_to_text(&body);
 
-    // 先頭 2000 文字で切り詰め
     if text.chars().count() > 2000 {
         text.chars().take(2000).collect::<String>() + "..."
     } else {
@@ -231,120 +359,168 @@ fn urlencoded(s: &str) -> String {
     result
 }
 
-fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<(), BoxError> {
-    let vocab = model.vocab();
-    // EOG トークン ID は llama.cpp がモデルの GGUF メタデータから読み取る値
-    // (モデルロード時に "EOG token" として stderr に出力される)
-    let format = localai::agent::Gemma4Format::new(vocab.eos(), 50, 212);
+fn resolve_model(spec: &str) -> Result<String, BoxError> {
+    // 1. ローカルファイルとして存在するか
+    if std::path::Path::new(spec).exists() {
+        return Ok(spec.to_string());
+    }
 
-    let tools = vec![
-        localai::agent::ToolDef {
-            name: "web_search".to_string(),
-            description: "Search the web for information. Returns titles, URLs, and snippets."
-                .to_string(),
-            parameters: vec![localai::agent::ToolParam {
-                name: "query".to_string(),
-                description: "Search query".to_string(),
-                param_type: "STRING".to_string(),
-                required: true,
-            }],
-        },
-        localai::agent::ToolDef {
-            name: "web_fetch".to_string(),
-            description: "Fetch the content of a web page by URL. Returns the page text."
-                .to_string(),
-            parameters: vec![localai::agent::ToolParam {
-                name: "url".to_string(),
-                description: "URL of the web page to fetch".to_string(),
-                param_type: "STRING".to_string(),
-                required: true,
-            }],
-        },
-    ];
+    // 2. repo:file 形式なら HuggingFace からダウンロード
+    if let Some((repo, file)) = spec.split_once(':') {
+        if repo.contains('/') {
+            eprintln!("モデルを準備中: {repo} / {file}");
+            let home = std::env::var("HOME")?;
+            let cache_dir = PathBuf::from(&home).join(".local/share/localai/models");
+            let api = hf_hub::api::sync::ApiBuilder::new()
+                .with_cache_dir(cache_dir)
+                .build()?;
+            let path = api.model(repo.to_string()).get(file)?;
+            return Ok(path.to_string_lossy().into_owned());
+        }
+    }
 
-    let mut agent =
-        localai::agent::Agent::new(model, format, n_ctx, 512, (64, 0.95, 1.0, 42))?;
-
-    let stderr = std::io::stderr();
-    let result = agent.run(
-        "You are a helpful assistant with web search and web fetch capabilities. Use web_search to find information, and web_fetch to read the full content of a specific URL.",
-        user_prompt,
-        &tools,
-        // ツール実行コールバック:
-        // モデルが出力した tool_call テキストから引数 JSON を抽出し、ここで実際の API 呼び出しを行う。
-        // 結果は文字列として返し、agent.rs 側で Gemma 4 形式に整形してモデルに注入される。
-        |tool_call| match tool_call.name.as_str() {
-            "web_search" => searxng_search(&tool_call.arguments),
-            "web_fetch" => web_fetch(&tool_call.arguments),
-            _ => format!("未知のツール: {}", tool_call.name),
-        },
-        stderr.lock(),
-        5,
-    )?;
-
-    println!("\n{result}");
-    eprintln!("--- 生成完了 ---");
-    Ok(())
+    // 3. どちらでもない
+    Err(format!(
+        "モデルが見つかりません: {spec}\n\
+         ローカルファイルパスまたは repo:file 形式で指定してください\n\
+         例: --model unsloth/gemma-4-27B-it-GGUF:gemma-4-27B-it-Q4_K_M.gguf"
+    )
+    .into())
 }
 
-fn run_simple(model: &localai::Model, user_prompt: &str, n_ctx: u32) -> Result<(), BoxError> {
-    let vocab = model.vocab();
-    let max_tokens: u32 = 512;
+// ────────────────────────────────────────────
+// セッション管理
+// ────────────────────────────────────────────
 
-    let mut ctx = localai::Context::new(model, n_ctx)?;
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionData {
+    id: String,
+    model: String,
+    created_at: String,
+    messages: Vec<Message>,
+}
 
-    let prompt = format!("<bos><|turn>user\n{user_prompt}<turn|>\n<|turn>model\n");
-    let tokens = vocab.tokenize(&prompt, true)?;
+struct Session {
+    id: String,
+    model: String,
+    messages: Vec<Message>,
+    file_path: PathBuf,
+}
 
-    let n_prompt = tokens.len();
-    eprintln!("プロンプトトークン数: {n_prompt}");
-
-    if n_prompt as u32 + max_tokens > n_ctx {
-        return Err("プロンプトが長すぎます".into());
+impl Session {
+    fn sessions_dir() -> Result<PathBuf, BoxError> {
+        let home = std::env::var("HOME")?;
+        let dir = PathBuf::from(&home).join(".local/share/localai/sessions");
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
     }
 
-    let mut batch = localai::Batch::new(n_ctx);
-    for (i, &token) in tokens.iter().enumerate() {
-        let is_last = i == n_prompt - 1;
-        batch.add(token, i as i32, is_last)?;
+    fn generate_id() -> String {
+        use std::time::SystemTime;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let secs = now.as_secs();
+        // UTC タイムスタンプを YYYYMMDD-HHMMSS に変換
+        let s = secs;
+        let days = s / 86400;
+        let time_of_day = s % 86400;
+        let hours = time_of_day / 3600;
+        let minutes = (time_of_day % 3600) / 60;
+        let seconds = time_of_day % 60;
+
+        // 簡易的な日付計算（うるう年考慮）
+        let (year, month, day) = days_to_ymd(days);
+        format!(
+            "{year:04}{month:02}{day:02}-{hours:02}{minutes:02}{seconds:02}"
+        )
     }
 
-    ctx.decode(&batch)?;
+    fn new(model_path: &str) -> Self {
+        let id = Self::generate_id();
+        let file_path = Self::sessions_dir()
+            .unwrap()
+            .join(format!("{id}.json"));
+        Self {
+            id,
+            model: model_path.to_string(),
+            messages: Vec::new(),
+            file_path,
+        }
+    }
 
-    let mut sampler = localai::Sampler::new(64, 0.95, 1.0, 42);
+    fn load(id: &str) -> Result<Self, BoxError> {
+        let file_path = Self::sessions_dir()?.join(format!("{id}.json"));
+        let content = std::fs::read_to_string(&file_path)?;
+        let data: SessionData = serde_json::from_str(&content)?;
+        Ok(Self {
+            id: data.id,
+            model: data.model,
+            messages: data.messages,
+            file_path,
+        })
+    }
 
-    let eos = vocab.eos();
-    let eot = "<turn|>";
-    let mut output = String::new();
-    let mut cur_pos = n_prompt as i32;
+    fn save(&self) -> Result<(), BoxError> {
+        let data = SessionData {
+            id: self.id.clone(),
+            model: self.model.clone(),
+            created_at: self.id.clone(), // ID がタイムスタンプなので同じ
+            messages: self.messages.clone(),
+        };
+        let json = serde_json::to_string_pretty(&data)?;
+        std::fs::write(&self.file_path, json)?;
+        Ok(())
+    }
 
-    eprintln!("--- 生成開始 ---");
+    fn add_message(&mut self, role: &str, content: &str) {
+        self.messages.push(Message {
+            role: role.to_string(),
+            content: content.to_string(),
+        });
+    }
 
-    for _ in 0..max_tokens {
-        let new_token = sampler.sample(&ctx, batch.n_tokens() - 1);
+    fn add_messages(&mut self, messages: &[Message]) {
+        self.messages.extend(messages.iter().cloned());
+    }
 
-        if new_token == eos {
+    fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+}
+
+/// Unix epoch からの日数を年月日に変換（うるう年考慮）
+fn days_to_ymd(total_days: u64) -> (u64, u64, u64) {
+    let mut days = total_days;
+    let mut year = 1970;
+
+    loop {
+        let days_in_year = if is_leap_year(year) { 366 } else { 365 };
+        if days < days_in_year {
             break;
         }
-
-        let piece = vocab.token_to_piece(new_token, false);
-
-        output.push_str(&piece);
-        if output.contains(eot) {
-            break;
-        }
-
-        print!("{piece}");
-        std::io::stdout().flush().ok();
-
-        batch.clear();
-        batch.add(new_token, cur_pos, true)?;
-        ctx.decode(&batch)?;
-
-        cur_pos += 1;
+        days -= days_in_year;
+        year += 1;
     }
 
-    println!();
-    eprintln!("--- 生成完了 ---");
-    Ok(())
+    let month_days = if is_leap_year(year) {
+        [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    } else {
+        [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    };
+
+    let mut month = 0;
+    for (m, &d) in month_days.iter().enumerate() {
+        if days < d {
+            month = m as u64 + 1;
+            break;
+        }
+        days -= d;
+    }
+
+    (year, month, days + 1)
+}
+
+fn is_leap_year(year: u64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
 }
