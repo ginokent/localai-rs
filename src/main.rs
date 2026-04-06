@@ -379,7 +379,40 @@ fn resolve_model(spec: &str) -> Result<String, BoxError> {
         }
     }
 
-    // 3. どちらでもない
+    // 3. repo のみ（/ を含むが : を含まない）→ .gguf ファイル一覧を表示して終了
+    if spec.contains('/') && !spec.contains(':') {
+        let home = std::env::var("HOME")?;
+        let cache_dir = PathBuf::from(&home).join(".local/share/localai/models");
+        let api = hf_hub::api::sync::ApiBuilder::new()
+            .with_cache_dir(cache_dir)
+            .build()?;
+        let repo = api.model(spec.to_string());
+        let info = repo.info()?;
+        let gguf_files: Vec<_> = info
+            .siblings
+            .iter()
+            .filter(|s| s.rfilename.ends_with(".gguf"))
+            .collect();
+
+        if gguf_files.is_empty() {
+            return Err(format!("{spec} に .gguf ファイルが見つかりません").into());
+        }
+
+        // ファイル一覧は stdout（パイプで使えるように）
+        println!("{spec} 内の .gguf ファイル:\n");
+        for f in &gguf_files {
+            println!("  {}", f.rfilename);
+        }
+        // ヒントは stderr
+        eprintln!("\n使用例:");
+        eprintln!(
+            "  localai --model {spec}:{}",
+            gguf_files[0].rfilename
+        );
+        std::process::exit(0);
+    }
+
+    // 4. どちらでもない
     Err(format!(
         "モデルが見つかりません: {spec}\n\
          ローカルファイルパスまたは repo:file 形式で指定してください\n\
