@@ -89,6 +89,86 @@ fn searxng_search(arguments_json: &str) -> String {
     }
 }
 
+fn web_fetch(arguments_json: &str) -> String {
+    let url = match serde_json::from_str::<serde_json::Value>(arguments_json) {
+        Ok(v) => v
+            .get("url")
+            .and_then(|u| u.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Err(_) => arguments_json.to_string(),
+    };
+
+    if url.is_empty() {
+        return "URL が空です".to_string();
+    }
+
+    eprintln!("[web_fetch] 取得中: {url}");
+
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("localai-rs/0.1")
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("HTTP クライアントの作成に失敗: {e}");
+            reqwest::blocking::Client::new()
+        });
+
+    let resp = match client.get(&url).send() {
+        Ok(r) => r,
+        Err(e) => return format!("リクエストに失敗: {e}"),
+    };
+
+    let body = match resp.text() {
+        Ok(t) => t,
+        Err(e) => return format!("レスポンスの読み取りに失敗: {e}"),
+    };
+
+    // 512 KB 上限
+    let body = if body.len() > 512 * 1024 {
+        body[..512 * 1024].to_string()
+    } else {
+        body
+    };
+
+    let text = html_to_text(&body);
+
+    // 先頭 2000 文字で切り詰め
+    if text.chars().count() > 2000 {
+        text.chars().take(2000).collect::<String>() + "..."
+    } else {
+        text
+    }
+}
+
+fn html_to_text(html: &str) -> String {
+    use regex::Regex;
+
+    // <script>...</script> と <style>...</style> を除去
+    let re_script = Regex::new(r"(?is)<script[^>]*>.*?</script>").unwrap();
+    let s = re_script.replace_all(html, "");
+    let re_style = Regex::new(r"(?is)<style[^>]*>.*?</style>").unwrap();
+    let s = re_style.replace_all(&s, "");
+
+    // HTML タグを除去
+    let re_tags = Regex::new(r"<[^>]+>").unwrap();
+    let s = re_tags.replace_all(&s, " ");
+
+    // HTML エンティティの基本的なデコード
+    let s = s
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ");
+
+    // 連続空白を正規化
+    let re_spaces = Regex::new(r"\s+").unwrap();
+    let s = re_spaces.replace_all(&s, " ");
+
+    s.trim().to_string()
+}
+
 fn urlencoded(s: &str) -> String {
     let mut result = String::new();
     for b in s.bytes() {
@@ -158,16 +238,30 @@ fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
     let vocab = model.vocab();
     let format = localai::agent::Gemma4Format::new(vocab.eos());
 
-    let tools = vec![localai::agent::ToolDef {
-        name: "web_search".to_string(),
-        description: "Search the web for information".to_string(),
-        parameters: vec![localai::agent::ToolParam {
-            name: "query".to_string(),
-            description: "Search query".to_string(),
-            param_type: "STRING".to_string(),
-            required: true,
-        }],
-    }];
+    let tools = vec![
+        localai::agent::ToolDef {
+            name: "web_search".to_string(),
+            description: "Search the web for information. Returns titles, URLs, and snippets."
+                .to_string(),
+            parameters: vec![localai::agent::ToolParam {
+                name: "query".to_string(),
+                description: "Search query".to_string(),
+                param_type: "STRING".to_string(),
+                required: true,
+            }],
+        },
+        localai::agent::ToolDef {
+            name: "web_fetch".to_string(),
+            description: "Fetch the content of a web page by URL. Returns the page text."
+                .to_string(),
+            parameters: vec![localai::agent::ToolParam {
+                name: "url".to_string(),
+                description: "URL of the web page to fetch".to_string(),
+                param_type: "STRING".to_string(),
+                required: true,
+            }],
+        },
+    ];
 
     let mut agent =
         localai::agent::Agent::new(model, format, n_ctx, 512, (64, 0.95, 1.0, 42))
@@ -178,10 +272,14 @@ fn run_agent(model: &localai::Model, user_prompt: &str, n_ctx: u32) {
 
     let stderr = std::io::stderr();
     let result = agent.run(
-        "You are a helpful assistant with web search capability. Use the web_search tool when you need current information.",
+        "You are a helpful assistant with web search and web fetch capabilities. Use web_search to find information, and web_fetch to read the full content of a specific URL.",
         user_prompt,
         &tools,
-        |tool_call| searxng_search(&tool_call.arguments),
+        |tool_call| match tool_call.name.as_str() {
+            "web_search" => searxng_search(&tool_call.arguments),
+            "web_fetch" => web_fetch(&tool_call.arguments),
+            _ => format!("未知のツール: {}", tool_call.name),
+        },
         stderr.lock(),
         5,
     );
