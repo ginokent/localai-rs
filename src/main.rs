@@ -88,10 +88,7 @@ fn run_chat(
     model_path: &str,
     resume_id: Option<&str>,
 ) -> Result<(), BoxError> {
-    let vocab = model.vocab();
-    // EOG トークン ID は llama.cpp がモデルの GGUF メタデータから読み取る値
-    // (モデルロード時に "EOG token" として stderr に出力される)
-    let format = Gemma4Format::new(vocab.eos(), 50, 212);
+    let format = Gemma4Format::new();
     let tools = build_tools();
 
     let mut agent =
@@ -152,8 +149,7 @@ fn run_chat(
 // ────────────────────────────────────────────
 
 fn run_oneshot(model: &localai::Model, prompt: &str) -> Result<(), BoxError> {
-    let vocab = model.vocab();
-    let format = Gemma4Format::new(vocab.eos(), 50, 212);
+    let format = Gemma4Format::new();
     let tools = build_tools();
 
     let mut agent =

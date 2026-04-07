@@ -55,28 +55,17 @@ pub trait ChatFormat {
 
     /// 生成テキストから全ての tool_call を検出
     fn parse_tool_calls(&self, generated: &str) -> Vec<ToolCall>;
-
-    /// 生成停止すべき全てのトークン ID を返す
-    fn stop_tokens(&self) -> Vec<i32>;
 }
 
 // ────────────────────────────────────────────
 // Gemma4Format
 // ────────────────────────────────────────────
 
-pub struct Gemma4Format {
-    eos_token: i32,
-    tool_response_token: i32,
-    eos_s_token: i32,
-}
+pub struct Gemma4Format;
 
 impl Gemma4Format {
-    pub fn new(eos_token: i32, tool_response_token: i32, eos_s_token: i32) -> Self {
-        Self {
-            eos_token,
-            tool_response_token,
-            eos_s_token,
-        }
+    pub fn new() -> Self {
+        Self
     }
 
     /// system + tools のプロンプト部分を構築（format_prompt と format_messages で共用）
@@ -278,15 +267,6 @@ impl ChatFormat for Gemma4Format {
         calls
     }
 
-    /// llama.cpp がモデルの GGUF メタデータから EOG (End of Generation) として
-    /// 登録するトークン一覧に基づく（モデルロード時のログに出力される）:
-    ///   - 106 `<turn|>`          : ターン終了。通常の生成停止
-    ///   - 50  `<|tool_response>` : ツール応答開始。モデルが自力で応答を捏造する前に停止し、
-    ///                              コード側が実際のツール実行結果を注入するために必要
-    ///   - 212 `</s>`             : 文末。会話全体の終了
-    fn stop_tokens(&self) -> Vec<i32> {
-        vec![self.eos_token, self.tool_response_token, self.eos_s_token]
-    }
 }
 
 // ────────────────────────────────────────────
@@ -469,21 +449,19 @@ impl<'a, F: ChatFormat> Agent<'a, F> {
         Ok(())
     }
 
-    /// EOG トークンのいずれかが生成されるまでトークンを生成する。
+    /// EOG トークンが生成されるまでトークンを生成する。
     ///
-    /// llama.cpp はモデルの GGUF メタデータから EOG トークン一覧を読み取り登録する。
-    /// 生成ループでは、この EOG トークン全てを停止条件にするのが正しい設計
-    /// （llama-server 等の公式実装も同様）。
-    /// 特定の1トークンだけを停止条件にすると、モデルが別の EOG トークンを生成した場合に
-    /// 停止できず、不要なテキスト（架空のツール応答等）を生成し続けてしまう。
+    /// llama.cpp の `llama_vocab_is_eog()` を使い、モデルの GGUF メタデータに
+    /// 登録された全 EOG トークンを動的に判定する。
+    /// これにより、モデルごとにトークン ID が異なっても正しく停止できる。
+    /// （EOG トークン一覧はモデルロード時に "EOG token" として stderr に出力される）
     fn generate_until_turn_end<W: Write>(&mut self, writer: &mut W) -> Result<String> {
-        let stop_tokens = self.format.stop_tokens();
         let mut output = String::new();
 
         for _ in 0..self.max_tokens_per_round {
             let new_token = self.sampler.sample(&self.ctx, self.batch.n_tokens() - 1);
 
-            if stop_tokens.contains(&new_token) {
+            if self.vocab.is_eog(new_token) {
                 break;
             }
 

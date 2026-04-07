@@ -122,6 +122,12 @@ impl Vocab {
         unsafe { ffi::llama_vocab_eos(self.ptr) }
     }
 
+    /// トークンが EOG (End of Generation) かどうかを判定。
+    /// llama.cpp がモデルの GGUF メタデータから読み取った EOG トークン一覧に基づく。
+    pub fn is_eog(&self, token: i32) -> bool {
+        unsafe { ffi::llama_vocab_is_eog(self.ptr, token) }
+    }
+
     /// テキストをトークン列に変換
     pub fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>> {
         let c_text = CString::new(text).map_err(|_| err("テキストに null バイトが含まれています"))?;
